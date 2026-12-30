@@ -22,6 +22,8 @@
   AL.nospace = (s) => String(s || '').replace(/\s+/g, '');
   /** 괄호 속 설명과 공백을 뺀 핵심 이름 */
   AL.base = (s) => AL.nospace(String(s || '').replace(PAREN, ''));
+  /** 괄호 기호만 지우고 안의 글자는 살린 이름 */
+  AL.flat = (s) => AL.nospace(s).replace(/[()（）]/g, '');
   AL.hasParen = (s) => /[(（][^)）]*[)）]/.test(String(s || ''));
   /** 괄호 속 설명만 (없으면 '') */
   AL.detail = (s) => {
@@ -63,6 +65,10 @@
       return coOccur ? null : 'paren';
     }
     if (coOccur) return null;
+    // 괄호 위치가 다름: 괄호 기호만 지운 이름이 상대의 핵심 이름과 같음
+    // (교직수당(가산금4) → 교직수당가산금4 = 교직수당가산금4(학급담당)의 핵심 이름)
+    const fa = AL.flat(a), fb = AL.flat(b);
+    if ((pa || pb) && (fa === bb || fb === ba || fa === fb)) return 'parenpos';
     // 끝 글자 하나 빠짐 (특기적성교육 ↔ 특기적성교육비)
     const [s, l] = ba.length <= bb.length ? [ba, bb] : [bb, ba];
     if (s.length >= 4 && l.length - s.length === 1 && l.startsWith(s)) return 'partial';
@@ -74,10 +80,10 @@
     }
     return null;
   };
-  AL.REASON = { space: '띄어쓰기 차이', paren: '괄호 속 설명 차이', partial: '글자 일부 빠짐', typo: '오타로 보임' };
+  AL.REASON = { space: '띄어쓰기 차이', paren: '괄호 속 설명 차이', parenpos: '괄호 위치 차이', partial: '글자 일부 빠짐', typo: '오타로 보임', keyword: '등록한 핵심 단어' };
 
   /* ---------- 규칙 다루기 ---------- */
-  AL.empty = () => ({ groups: [], rejected: [] });
+  AL.empty = () => ({ groups: [], rejected: [], keywords: [] });
   AL.normalizeRules = (r) => {
     const out = AL.empty();
     if (!r) return out;
@@ -88,7 +94,31 @@
       out.groups.push({ id: gr.id || `${gr.g}:${gr.name}:${Date.now()}`, g: gr.g, name: String(gr.name).trim(), members });
     });
     out.rejected = [...new Set((r.rejected || []).filter((x) => typeof x === 'string'))];
+    const seen = new Set();
+    (r.keywords || []).forEach((k) => {
+      if (!k || !GROUPS.includes(k.g)) return;
+      const word = AL.flat(k.word);
+      if (word.length < 2 || seen.has(k.g + '|' + word)) return;
+      seen.add(k.g + '|' + word);
+      out.keywords.push({ g: k.g, word });
+    });
     return out;
+  };
+  /** 핵심 단어 추가·삭제 */
+  AL.addKeyword = (rules0, g, word) => {
+    const rules = AL.normalizeRules(JSON.parse(JSON.stringify(rules0 || AL.empty())));
+    rules.keywords.push({ g, word });
+    return AL.normalizeRules(rules);
+  };
+  AL.removeKeyword = (rules0, g, word) => {
+    const rules = AL.normalizeRules(JSON.parse(JSON.stringify(rules0 || AL.empty())));
+    rules.keywords = rules.keywords.filter((k) => !(k.g === g && k.word === AL.flat(word)));
+    return rules;
+  };
+  /** 이름에 들어 있는 등록 핵심 단어 */
+  AL.keywordOf = (rules, g, name) => {
+    const f = AL.flat(name);
+    return ((rules && rules.keywords) || []).filter((k) => k.g === g && f.includes(k.word)).map((k) => k.word);
   };
   /** g 그룹에서 원본 이름 → 대표 이름 */
   AL.mapOf = (rules) => {
@@ -158,6 +188,7 @@
     let out = AL.normalizeRules(a0);
     const b = AL.normalizeRules(b0);
     b.groups.forEach((gr) => { out = AL.merge(out, gr.g, gr.members, (AL.groupOf(out, gr.g, gr.members[0]) || gr).name); });
+    out.keywords = AL.normalizeRules({ keywords: out.keywords.concat(b.keywords) }).keywords;
     out.rejected = [...new Set(out.rejected.concat(b.rejected))].filter((k) => {
       const [g, x, y] = k.split('|');
       const gx = AL.groupOf(out, g, x);
@@ -209,23 +240,43 @@
       const parent = new Map(names.map((n) => [n, n]));
       const find = (x) => { while (parent.get(x) !== x) { parent.set(x, parent.get(parent.get(x))); x = parent.get(x); } return x; };
       const reasons = new Map();
+      const co = (a, b) => [...months.get(a)].some((id) => months.get(b).has(id));
+      const memberList = new Map(names.map((n) => [n, [n]]));
+      // 두 후보를 이을 때, 합친 결과 안에 같은 달에 함께 나온 이름이 생기면 잇지 않는다
+      const join = (a, b) => {
+        const ra = find(a), rb = find(b);
+        if (ra === rb) return true;
+        const A0 = memberList.get(ra), B0 = memberList.get(rb);
+        if (A0.some((x) => B0.some((y) => co(x, y)))) return false;
+        parent.set(ra, rb); memberList.set(rb, B0.concat(A0)); memberList.delete(ra);
+        return true;
+      };
+      const kws = rules.keywords.filter((k) => k.g === g);
       for (let i = 0; i < names.length; i++) {
         for (let j = i + 1; j < names.length; j++) {
           const a = names[i], b = names[j];
           if (rejected.has(pairKey(g, a, b))) continue;
           const ra = repOf(a), rb = repOf(b);
           if (ra && ra === rb) continue;                      // 이미 같은 묶음
-          const co = [...months.get(a)].some((id) => months.get(b).has(id));
-          const why = AL.similar(a, b, co);
+          const isCo = co(a, b);
+          let why = AL.similar(a, b, isCo);
+          if (!why && !isCo && kws.length) {
+            const fa = AL.flat(a), fb = AL.flat(b);
+            if (kws.some((k) => fa.includes(k.word) && fb.includes(k.word))) why = 'keyword';
+          }
           if (!why) continue;
-          parent.set(find(a), find(b));
+          if (!join(a, b)) continue;
           reasons.set(pairKey(g, a, b), why);
         }
       }
       // 이미 같은 묶음인 이름들도 하나로 이어 둔다(새 이름이 묶음 일부와 비슷할 때 묶음 전체를 보이기 위해)
       rules.groups.filter((gr) => gr.g === g).forEach((gr) => {
         const present = gr.members.filter((m) => parent.has(m));
-        for (let k = 1; k < present.length; k++) parent.set(find(present[k]), find(present[0]));
+        for (let k = 1; k < present.length; k++) {
+          const ra = find(present[k]), rb = find(present[0]);
+          if (ra === rb) continue;
+          parent.set(ra, rb); memberList.set(rb, memberList.get(rb).concat(memberList.get(ra))); memberList.delete(ra);
+        }
       });
       const clusters = new Map();
       names.forEach((n) => { const r = find(n); if (!clusters.has(r)) clusters.set(r, []); clusters.get(r).push(n); });
@@ -248,6 +299,34 @@
       });
     });
     return out;
+  };
+
+  /**
+   * 직접 묶기 창: 한 이름을 기준으로 같은 구분의 다른 이름들을 비슷한 순서로 정렬
+   * 반환: [{ name, count, why: 이유|null, coOccur, group: 묶음 이름|null }]
+   */
+  AL.rankFor = (records, rules0, g, target) => {
+    const rules = AL.normalizeRules(rules0);
+    const count = new Map(), months = new Map();
+    records.forEach((r) => (r[g] || []).forEach((it) => {
+      if (!it.name) return;
+      count.set(it.name, (count.get(it.name) || 0) + 1);
+      if (!months.has(it.name)) months.set(it.name, new Set());
+      months.get(it.name).add(r.id);
+    }));
+    const tm = months.get(target) || new Set();
+    const tKw = AL.keywordOf(rules, g, target);
+    const score = (x) => (x.why ? (x.why === 'keyword' ? 2 : 3) : 0) + (x.coOccur ? -2 : 0);
+    return [...count.keys()].filter((n) => n !== target).map((n) => {
+      const isCo = [...(months.get(n) || [])].some((id) => tm.has(id));
+      let why = AL.similar(target, n, isCo);
+      if (!why && !isCo && tKw.some((w) => AL.flat(n).includes(w))) why = 'keyword';
+      const gr = AL.groupOf(rules, g, n);
+      // 글자가 겹치는 정도(보조 정렬)
+      const a = AL.base(target), b = AL.base(n);
+      let common = 0; for (const ch of new Set(a)) if (b.includes(ch)) common++;
+      return { name: n, count: count.get(n), why, reason: why ? AL.REASON[why] : '', coOccur: isCo, group: gr ? gr.name : null, common };
+    }).sort((x, y) => score(y) - score(x) || y.common - x.common || y.count - x.count || x.name.localeCompare(y.name, 'ko'));
   };
 
   /** 묶음의 원본 이름별 합계 (연도와 달 목록으로 범위를 정함) */

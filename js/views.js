@@ -87,7 +87,8 @@
         <div class="block-head"><h3>${g.label}</h3><span class="small muted">${items.length}개 항목</span></div>
         ${items.length ? `<ul class="lines">${items.map((it) => {
           const r0 = rep(it.name);
-          const name = `<span class="line-name">${esc(it.name || '(이름 없음)')}${changed(it) ? '<span class="tag edit">수정</span>' : ''}${r0 ? `<span class="tag group" title="분석·비교·검색에서는 이 이름으로 묶어 봅니다">묶음: ${esc(r0)}</span>` : ''}</span>`;
+          const mbtn = it.name ? `<button type="button" class="mini-btn" data-merge="${g.key}" data-name="${esc(it.name)}" aria-label="${esc(it.name)} 다른 항목과 묶기">묶기</button>` : '';
+          const name = `<span class="line-name">${esc(it.name || '(이름 없음)')}${changed(it) ? '<span class="tag edit">수정</span>' : ''}${r0 ? `<span class="tag group" title="분석·비교·검색에서는 이 이름으로 묶어 봅니다">묶음: ${esc(r0)}</span>` : ''}${mbtn}</span>`;
           const amt = `<span class="line-amt">${it.amount == null ? '<span class="tag warn">확인 필요</span>' : U.fmt(it.amount)}</span>`;
           return `<li class="line">${it.calc && it.calc.raw
             ? `<details><summary class="line-main">${name}${amt}</summary>${calcHtml(it.calc)}</details>`
@@ -411,6 +412,88 @@
     ];
   }
   PS.viewsAlias = { aliasBody, aliasButtons, applyAliasAnswer };
+  /** 월별 명세에서 직접 묶기: 이 이름과 같은 항목을 사용자가 고른다 */
+  async function mergeDialog(g, target) {
+    const AL = PS.alias;
+    const recs = await S.all();
+    let rules = await PS.aliasStore.get();
+    const cur = AL.groupOf(rules, g, target);
+    const rank = AL.rankFor(recs, rules, g, target);
+    const count = new Map(); recs.forEach((r) => (r[g] || []).forEach((it) => { if (it.name) count.set(it.name, (count.get(it.name) || 0) + 1); }));
+    const kwNow = AL.keywordOf(rules, g, target);
+    const body = `
+      <p><strong>${esc(target)}</strong>과(와) 같은 항목을 고르세요. <span class="small muted">${A.GROUP_LABEL[g]} 항목 중에서만 고를 수 있습니다.</span></p>
+      ${cur ? `<div class="notice info" style="margin-top:10px">지금 <strong>${esc(cur.name)}</strong> 묶음에 들어 있습니다: ${cur.members.map(esc).join(' · ')}
+        <div class="row" style="margin-top:8px"><button type="button" class="btn small danger" id="mg-out">이 이름만 묶음에서 빼기</button></div></div>` : ''}
+      <label class="f" style="margin-top:12px"><span>이름 찾기</span><input class="input" id="mg-q" type="search" placeholder="예: 가산금" autocomplete="off"></label>
+      <div class="al-list mg-list" id="mg-list" style="margin-top:8px">
+        ${rank.length ? rank.map((x, i) => `<label class="al-item" data-row="${esc(x.name)}"><input type="checkbox" data-mg="${i}" ${cur && cur.members.includes(x.name) ? 'checked' : ''}>
+          <span class="al-name">${esc(x.name)}${x.reason ? `<span class="tag group">${esc(x.reason)}</span>` : ''}${x.group && !(cur && cur.members.includes(x.name)) ? `<span class="tag file">묶음: ${esc(x.group)}</span>` : ''}${x.coOccur ? '<span class="tag warn">같은 달에 함께 나옴</span>' : ''}</span>
+          <span class="al-count">${x.count}개월</span></label>`).join('') : '<p class="muted">이 구분에 다른 항목이 없습니다.</p>'}
+      </div>
+      <p class="small muted" style="margin-top:6px">위쪽은 이름이 비슷한 항목입니다. '같은 달에 함께 나옴'은 한 명세서에 둘 다 있었던 항목이라 보통 서로 다른 항목입니다.</p>
+      <label class="f" style="margin-top:12px"><span>대표 이름</span><input class="input" id="mg-rep" value="${esc(cur ? cur.name : target)}" autocomplete="off"></label>
+      <label class="f" style="margin-top:12px"><span>핵심 단어 (선택) — 이 단어가 들어간 이름이 새로 나오면 앞으로도 제안합니다</span>
+        <input class="input" id="mg-kw" placeholder="예: 가산금4" autocomplete="off"></label>
+      ${kwNow.length ? `<p class="small muted" style="margin-top:4px">이 이름에 이미 등록된 핵심 단어: ${kwNow.map(esc).join(', ')}</p>` : ''}`;
+    const ans = await UI.modal({
+      title: '다른 항목과 묶기',
+      body,
+      buttons: [
+        { label: '묶기', cls: 'primary', handler: (b0, close) => {
+          const picked = UI.$$('[data-mg]', b0).filter((x) => x.checked).map((x) => rank[Number(x.dataset.mg)].name);
+          const rep = b0.querySelector('#mg-rep').value.trim();
+          const kw = b0.querySelector('#mg-kw').value.trim();
+          if (!picked.length && !kw) { UI.toast('같은 항목을 하나 이상 고르거나 핵심 단어를 적어 주세요'); return; }
+          if (picked.length && !rep) { b0.querySelector('#mg-rep').classList.add('bad'); return; }
+          if (kw && AL.flat(kw).length < 2) { UI.toast('핵심 단어는 두 글자 이상으로 적어 주세요'); return; }
+          close({ act: 'merge', picked, rep, kw });
+        } },
+        { label: '취소', value: undefined },
+      ],
+      onMount: (b0, close) => {
+        const q = b0.querySelector('#mg-q');
+        const rep = b0.querySelector('#mg-rep');
+        let repTouched = false;
+        rep.addEventListener('input', () => { repTouched = true; });
+        q.addEventListener('input', () => {
+          const t = AL.flat(q.value);
+          UI.$$('[data-row]', b0).forEach((row) => { row.style.display = !t || AL.flat(row.dataset.row).includes(t) ? '' : 'none'; });
+        });
+        UI.$$('[data-mg]', b0).forEach((cb) => cb.addEventListener('change', () => {
+          if (repTouched || cur) return;
+          // 대표 이름 기본값: 고른 이름들 중 가장 많이 나온 이름
+          const names = [target].concat(UI.$$('[data-mg]', b0).filter((x) => x.checked).map((x) => rank[Number(x.dataset.mg)].name));
+          names.sort((a, b) => (count.get(b) || 0) - (count.get(a) || 0) || Number(AL.hasParen(a)) - Number(AL.hasParen(b)) || a.length - b.length);
+          rep.value = names[0];
+        }));
+        const out = b0.querySelector('#mg-out');
+        if (out) out.onclick = () => close({ act: 'out' });
+      },
+    });
+    if (!ans) return false;
+    if (ans.act === 'out') {
+      rules = AL.removeMember(rules, cur.id, target);
+      await PS.aliasStore.set(rules); UI.toast(`'${target}'을(를) 묶음에서 뺐습니다`); return true;
+    }
+    if (ans.picked.length) {
+      const all = [target].concat(ans.picked);
+      // 지금 묶음에 있었는데 체크를 푼 이름은 묶음에서 빼고, 다시 묻지 않도록 기록
+      if (cur) {
+        const dropped = cur.members.filter((n) => n !== target && !ans.picked.includes(n));
+        dropped.forEach((n) => { const gr = AL.groupOf(rules, g, n); if (gr) rules = AL.removeMember(rules, gr.id, n); });
+      }
+      rules = AL.merge(rules, g, all, ans.rep);
+    } else if (cur && cur.members.length > 1) {
+      // 아무것도 고르지 않고 핵심 단어만 적은 경우: 묶음은 그대로
+    }
+    if (ans.kw) rules = AL.addKeyword(rules, g, ans.kw);
+    await PS.aliasStore.set(rules);
+    UI.toast(ans.picked.length ? `'${ans.rep}'(으)로 묶었습니다` : '핵심 단어를 등록했습니다');
+    return true;
+  }
+  PS.views.mergeDialog = mergeDialog;
+
   /** 저장 직전: 새 명세서의 항목 이름이 기존 항목과 비슷하면 묻는다 */
   async function aliasPrompt(record) {
     try {
@@ -541,6 +624,13 @@
       </div>
       ${trendBlock()}
     </div>`;
+    box.addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-merge]');
+      if (!btn) return;
+      e.preventDefault(); e.stopPropagation();
+      const done = await mergeDialog(btn.dataset.merge, btn.dataset.name);
+      if (done) V.month([y, m]);
+    });
     box.querySelector('#del-rec').onclick = async () => {
       if (!(await UI.confirm(`${UI.ymLabel(y, m)} 기록을 삭제할까요?`, '삭제하면 되돌릴 수 없습니다. 필요하면 먼저 데이터 관리에서 백업해 두세요.', '삭제', true))) return;
       await S.remove(rec.id);
@@ -1265,6 +1355,15 @@
                 <label class="f" style="margin-top:10px"><span>대표 이름</span><input class="input" id="man-rep" autocomplete="off"></label>
                 <div class="row" style="margin-top:10px"><button type="button" class="btn primary small" id="man-go">고른 이름 묶기</button></div>
               </div></details>`;
+            h += `<h3 style="margin:18px 0 6px">핵심 단어 ${rules.keywords.length}개</h3>
+              <p class="small muted">이 단어가 들어간 이름이 나오면 같은 항목 후보로 제안합니다. 같은 달 명세서에 함께 나오는 이름끼리는 제안하지 않습니다.</p>
+              ${rules.keywords.length ? `<div class="chips" style="margin-top:8px">${rules.keywords.map((k) => `<span class="chip-x">${esc(k.word)}<small class="muted" style="margin-left:4px">${gl[k.g]}</small><button type="button" data-kwrm="${k.g}" data-word="${esc(k.word)}" aria-label="${esc(k.word)} 삭제" title="삭제">✕</button></span>`).join('')}</div>` : ''}
+              <div class="kw-add">
+                <select class="input" id="kw-g" aria-label="구분">${['payments', 'taxes', 'deductions'].map((g) => `<option value="${g}">${gl[g]}</option>`).join('')}</select>
+                <input class="input" id="kw-word" placeholder="예: 가산금4" autocomplete="off" aria-label="핵심 단어">
+                <button type="button" class="btn small" id="kw-add">추가</button>
+              </div>`;
+            h += '<p class="small muted" style="margin-top:12px">월별 명세의 각 항목 옆 <strong>묶기</strong> 버튼으로도 직접 묶을 수 있습니다.</p>';
             h += rules.rejected.length ? `<p class="small muted" style="margin-top:12px">"서로 다른 항목"으로 답한 조합 ${rules.rejected.length}개는 다시 묻지 않습니다. <button type="button" class="btn small" id="rej-reset">모두 다시 묻기</button></p>` : '';
             h += '<p class="small muted" style="margin-top:10px">묶음은 연도별 분석·연도 비교·검색·추세 그래프에 적용됩니다. 월별 명세는 원본 이름 그대로 보입니다. 원본 기록은 바뀌지 않습니다.</p>';
             return h;
@@ -1350,6 +1449,15 @@
       });
       if (name) await saveRules(AL.rename(rules, gr.id, name), '대표 이름을 바꿨습니다');
     });
+    UI.$$('[data-kwrm]').forEach((btn) => btn.onclick = async () => {
+      await saveRules(AL.removeKeyword(rules, btn.dataset.kwrm, btn.dataset.word), `핵심 단어 '${btn.dataset.word}'을(를) 지웠습니다`);
+    });
+    const kwAdd = document.getElementById('kw-add');
+    if (kwAdd) kwAdd.onclick = async () => {
+      const w = document.getElementById('kw-word').value.trim();
+      if (AL.flat(w).length < 2) { UI.toast('핵심 단어는 두 글자 이상으로 적어 주세요'); return; }
+      await saveRules(AL.addKeyword(rules, document.getElementById('kw-g').value, w), `핵심 단어 '${AL.flat(w)}'을(를) 등록했습니다`);
+    };
     const rr = document.getElementById('rej-reset');
     if (rr) rr.onclick = async () => {
       if (!(await UI.confirm('다시 묻기로 할까요?', '"서로 다른 항목"으로 답했던 조합을 모두 지웁니다. 비슷한 이름이 다시 후보로 나옵니다.', '모두 다시 묻기'))) return;
