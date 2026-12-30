@@ -71,8 +71,9 @@
       <pre>${esc(calc.raw)}</pre>
       ${calc.status === 'partial' || calc.status === 'failed' ? '<p class="small muted" style="margin-top:6px">위 원문 중 일부는 항목별로 나누지 않고 원문 그대로 보관했습니다.</p>' : ''}</div>`;
   }
-  function ledgerBlock(rec, g) {
+  function ledgerBlock(rec, g, amap) {
     const items = rec[g.key] || [];
+    const rep = (n) => (amap && amap[g.key] ? amap[g.key].get(n) : null);
     const orig = rec.original;
     const changed = (it) => {
       if (!orig) return false;
@@ -85,7 +86,8 @@
       <section class="block ledger ${g.cls}">
         <div class="block-head"><h3>${g.label}</h3><span class="small muted">${items.length}개 항목</span></div>
         ${items.length ? `<ul class="lines">${items.map((it) => {
-          const name = `<span class="line-name">${esc(it.name || '(이름 없음)')}${changed(it) ? '<span class="tag edit">수정</span>' : ''}</span>`;
+          const r0 = rep(it.name);
+          const name = `<span class="line-name">${esc(it.name || '(이름 없음)')}${changed(it) ? '<span class="tag edit">수정</span>' : ''}${r0 ? `<span class="tag group" title="분석·비교·검색에서는 이 이름으로 묶어 봅니다">묶음: ${esc(r0)}</span>` : ''}</span>`;
           const amt = `<span class="line-amt">${it.amount == null ? '<span class="tag warn">확인 필요</span>' : U.fmt(it.amount)}</span>`;
           return `<li class="line">${it.calc && it.calc.raw
             ? `<details><summary class="line-main">${name}${amt}</summary>${calcHtml(it.calc)}</details>`
@@ -344,6 +346,7 @@
       if (!ok) return;
     }
     const record = PS.buildRecord(Object.assign({}, draft, { meta: q.rec.meta, extractedAt: q.rec.extractedAt, printedDate: q.rec.printedDate }), q.rec);
+    await aliasPrompt(record);
     const existing = await S.get(record.id);
     if (existing) {
       const choice = await duplicateDialog(existing, record);
@@ -367,6 +370,70 @@
       box.querySelector('#up-more').onclick = () => document.getElementById('file').click();
     }
   }
+  /* 유사 항목 묶음 확인창 (body: 체크박스 목록 + 대표 이름 입력) */
+  function aliasBody(sg, opts) {
+    const AL = PS.alias;
+    const newSet = new Set((opts && opts.newNames) || []);
+    return `
+      <p>${esc(opts && opts.lead ? opts.lead : '이름이 비슷한 항목이 있습니다. 같은 항목이면 하나로 묶어 분석·비교·검색에서 함께 볼 수 있습니다.')}</p>
+      <p class="small muted" style="margin-top:4px">${A.GROUP_LABEL[sg.g]} 항목 · ${esc(sg.reasons.join(', '))}${sg.existingId ? ' · 기존 묶음에 추가' : ''}</p>
+      <div class="al-list" style="margin-top:10px">
+        ${sg.items.map((it, i) => `<label class="al-item"><input type="checkbox" data-al="${i}" checked>
+          <span class="al-name">${esc(it.name)}${newSet.has(it.name) ? '<span class="tag edit">이번 명세서</span>' : ''}${it.inGroup ? '<span class="tag group">묶음</span>' : ''}</span>
+          <span class="al-count">${it.count}개월</span></label>`).join('')}
+      </div>
+      <label class="f" style="margin-top:12px"><span>대표 이름 (분석·비교·검색에 쓰는 이름)</span>
+        <input class="input" id="al-rep" value="${esc(sg.suggestedName)}" autocomplete="off"></label>
+      <p class="small muted" style="margin-top:8px">원본 명세서의 이름은 바뀌지 않습니다. 체크를 풀면 그 이름은 묶지 않고, 다시 묻지 않습니다. 언제든 데이터 관리 → 항목 묶기에서 되돌릴 수 있습니다.</p>`;
+  }
+  /** 확인창 결과를 규칙에 반영. act: merge | reject | later */
+  function applyAliasAnswer(rules, sg, ans) {
+    const AL = PS.alias;
+    if (!ans || ans.act === 'later') return rules;
+    const all = sg.items.map((x) => x.name);
+    if (ans.act === 'reject') return AL.reject(rules, sg.g, all);
+    let r = AL.merge(rules, sg.g, ans.names, ans.rep);
+    const out = all.filter((n) => !ans.names.includes(n));
+    if (out.length) r = AL.rejectBetween(r, sg.g, ans.names, out);
+    return r;
+  }
+  function aliasButtons(sg) {
+    return [
+      { label: '같은 항목으로 묶기', cls: 'primary', handler: (body, close) => {
+        const names = UI.$$('[data-al]', body).filter((x) => x.checked).map((x) => sg.items[Number(x.dataset.al)].name);
+        const rep = body.querySelector('#al-rep').value.trim();
+        if (names.length < 2) { UI.toast('묶을 이름을 두 개 이상 골라 주세요'); return; }
+        if (!rep) { body.querySelector('#al-rep').classList.add('bad'); return; }
+        close({ act: 'merge', names, rep });
+      } },
+      { label: '서로 다른 항목', value: { act: 'reject' } },
+      { label: '나중에', value: { act: 'later' } },
+    ];
+  }
+  PS.viewsAlias = { aliasBody, aliasButtons, applyAliasAnswer };
+  /** 저장 직전: 새 명세서의 항목 이름이 기존 항목과 비슷하면 묻는다 */
+  async function aliasPrompt(record) {
+    try {
+      const AL = PS.alias;
+      const others = (await S.all()).filter((r) => r.id !== record.id);
+      let rules = await PS.aliasStore.get();
+      const newNames = ['payments', 'taxes', 'deductions'].flatMap((g) => (record[g] || []).map((i) => i.name)).filter(Boolean);
+      const list = AL.suggest(others, rules, { extra: [record], only: newNames });
+      if (!list.length) return;
+      let changed = false;
+      for (let k = 0; k < list.length; k++) {
+        const sg = list[k];
+        const ans = await UI.modal({
+          title: `같은 항목인가요?${list.length > 1 ? ` (${k + 1}/${list.length})` : ''}`,
+          body: aliasBody(sg, { newNames, lead: `이번 ${UI.ymLabel(record.year, record.month)} 명세서의 항목 이름이 이미 저장된 항목과 비슷합니다.` }),
+          buttons: aliasButtons(sg),
+        });
+        if (ans && ans.act !== 'later') { rules = applyAliasAnswer(rules, sg, ans); changed = true; }
+      }
+      if (changed) { await PS.aliasStore.set(rules); UI.toast('항목 묶음을 저장했습니다'); }
+    } catch (e) { console.warn('항목 묶음 확인을 건너뜀', e); }
+  }
+
   async function duplicateDialog(existing, incoming) {
     const label = UI.ymLabel(incoming.year, incoming.month);
     for (;;) {
@@ -398,6 +465,8 @@
   const monthState = { metric: 'total:netPay' };
   V.month = async (params) => {
     const recs = await S.all();
+    const amap = PS.alias.mapOf(await PS.aliasStore.get());
+    const canonRecs = PS.alias.canonize(recs, await PS.aliasStore.get());
     let y = Number(params[0]), m = Number(params[1]);
     if (!y) {
       const last = recs[recs.length - 1];
@@ -452,7 +521,7 @@
       box.innerHTML = `<section class="block empty-state"><h2>${UI.ymLabel(y, m)}의 급여명세서 데이터가 없습니다.</h2>
         <p>이 달의 명세서를 올리면 여기에 표시됩니다.</p><a class="btn primary" href="#/upload">명세서 올리기</a></section>`;
       if (recs.length) box.insertAdjacentHTML('beforeend', trendBlock());
-      if (recs.length) drawTrend(recs, y, m);
+      if (recs.length) drawTrend(canonRecs, y, m);
       return;
     }
     if (edit) return renderMonthEdit(box, rec);
@@ -462,7 +531,7 @@
       ${splitHero(rec)}
       ${factsBlock(rec, true)}
       ${UI.issueBox(issues, '확인 필요')}
-      <div class="ledgers">${GROUPS.map((g) => ledgerBlock(rec, g)).join('')}</div>
+      <div class="ledgers">${GROUPS.map((g) => ledgerBlock(rec, g, amap)).join('')}</div>
       <p class="small muted">항목 이름 옆 ⌄ 표시를 누르면 명세서의 계산근거를 볼 수 있습니다.</p>
       <div class="row">
         <a class="btn primary" href="#/month/${y}/${m}/edit">수정</a>
@@ -491,7 +560,7 @@
         buttons: [{ label: '닫기', value: 1 }],
       });
     };
-    drawTrend(recs, y, m);
+    drawTrend(canonRecs, y, m);
   };
 
   function trendBlock() {
@@ -568,7 +637,7 @@
   /* ---------- 연도별 분석 ---------- */
   const yearState = { metric: 'total:netPay' };
   V.year = async (params) => {
-    const recs = await S.all();
+    const recs = await S.allCanon();
     if (!recs.length) {
       main().innerHTML = `<section class="block empty-state"><h1>분석할 기록이 아직 없습니다</h1><p>명세서를 올리면 연도별 합계와 월별 변화를 볼 수 있습니다.</p><a class="btn primary" href="#/upload">명세서 올리기</a></section>`;
       return;
@@ -713,7 +782,7 @@
   const monthList = (ms) => (ms && ms.length ? ms.map((m) => `${m}월`).join(', ') : '없음');
 
   V.compare = async (params) => {
-    const recs = await S.all();
+    const recs = await S.allCanon();
     const years = A.years(recs);
     if (years.length < 2) {
       main().innerHTML = `<div class="page-head"><div><h1>연도 비교</h1></div></div>
@@ -852,13 +921,24 @@
             const cls = { payments: 'pay', taxes: 'tax', deductions: 'ded' }[g];
             const val = (inX, v, mX, mAll) => (inX ? `${U.fmt(v)}${mX !== mAll ? `<small>(${mX}개월)</small>` : ''}` : '<span class="muted">없음</span>');
             return `<h3 class="grp-${cls}" style="margin:14px 0 2px">${A.GROUP_LABEL[g]}</h3>
-              <ul class="lines cmp-lines">${list.map((it) => `<li class="line"><div class="line-main">
+              <ul class="lines cmp-lines">${list.map((it) => {
+                const main = `<div class="line-main">
                 <span class="line-name">${esc(it.name)}${!it.inA ? '<span class="tag file">신규</span>' : ''}${!it.inB ? '<span class="tag file">없어짐</span>' : ''}
                   <span class="cmp-vals">${base} ${val(it.inA, it.a, it.monthsA, c.monthsBase.length)} → ${target} ${val(it.inB, it.b, it.monthsB, c.monthsTarget.length)}</span></span>
                 <span class="line-amt cmp-d ${dcls(it.diff)}">${signed(it.diff)}${it.diff == null ? "" : `<small>${pct(it.pct)}</small>`}</span>
-              </div></li>`).join('')}</ul>`;
+              </div>`;
+                // 묶음 항목: 원래 이름(괄호 설명)별 세부 내역
+                const mA = PS.alias.memberSums(recs, g, it.name, base, c.monthsBase);
+                const mB = PS.alias.memberSums(recs, g, it.name, target, c.monthsTarget);
+                const origs = [...new Set([...mA.keys(), ...mB.keys()])];
+                if (origs.length < 2 && !(origs.length === 1 && origs[0] !== it.name)) return `<li class="line">${main}</li>`;
+                const cell = (m, o) => (m.has(o) ? `${U.fmt(m.get(o).sum)}<small>(${m.get(o).months}건)</small>` : '<span class="muted">없음</span>');
+                return `<li class="line"><details class="grp-detail"><summary>${main.replace('<span class="line-name">', '<span class="line-name"><span class="tag group">묶음 ' + origs.length + '</span>')}</summary>
+                  <ul class="sub-lines">${origs.map((o) => `<li><span class="sub-name">${esc(o)}</span><span class="sub-vals">${base} ${cell(mA, o)} → ${target} ${cell(mB, o)}</span></li>`).join('')}</ul>
+                </details></li>`;
+              }).join('')}</ul>`;
           }).join('')}
-          <p class="chart-note">괄호 안 개월 수는 그 항목이 실제로 있었던 달의 수입니다(명절휴가비처럼 특정 달에만 나오는 항목).</p>
+          <p class="chart-note">괄호 안 개월 수는 그 항목이 실제로 있었던 달의 수입니다(명절휴가비처럼 특정 달에만 나오는 항목). <span class="tag group">묶음</span> 표시를 누르면 원래 이름별 세부 내역이 보입니다. 묶음은 데이터 관리의 <a href="#/data">항목 묶기</a>에서 바꿀 수 있습니다.</p>
         </section>
 
         <section class="block">
@@ -1025,7 +1105,7 @@
     return html;
   };
   V.search = async (params) => {
-    const recs = await S.all();
+    const recs = await S.allCanon();
     if (params[0] != null && params[0] !== '') {
       try { searchState.q = decodeURIComponent(params.join('/')); } catch (e) { searchState.q = params.join('/'); }
     }
@@ -1070,13 +1150,14 @@
           return `<section class="block ledger ${g.cls}" style="margin-top:12px">
             <div class="block-head"><h2>${g.label}</h2><span class="small muted">${list.length}개</span></div>
             ${list.map((it) => `<details class="sr-item"><summary>
-                <span class="sr-name">${hl(it.name, t)}</span>
+                <span class="sr-name">${hl(it.name, t)}${it.members.length > 1 || (it.members[0] && it.members[0] !== it.name) ? `<span class="tag group">묶음 ${it.members.length}</span>` : ''}</span>
                 <span class="sr-sum">${U.fmt(it.total)}<small>${it.count}건${it.missing ? ` · 확인 필요 ${it.missing}` : ''}</small></span>
               </summary>
+              ${it.members.length > 1 || (it.members[0] && it.members[0] !== it.name) ? `<p class="sr-members">포함된 이름: ${it.members.map((n) => hl(n, t)).join(' · ')}</p>` : ''}
               ${it.years.map((y) => `<div class="sr-year">
                 <div class="sr-year-head"><span>${y.year}년</span><span>${U.fmt(y.sum)}원 · ${y.months.length}건</span></div>
                 <ul class="lines">${y.months.map((m) => `<li class="line"><a class="line-main" href="#/month/${m.year}/${m.month}">
-                  <span class="line-name">${m.year}년 ${m.month}월</span>
+                  <span class="line-name">${m.year}년 ${m.month}월${m.origs.length && (m.origs.length > 1 || m.origs[0] !== it.name) ? `<small class="sr-orig">${m.origs.map(esc).join(' + ')}</small>` : ''}</span>
                   <span class="line-amt">${m.amount == null ? '<span class="tag warn">확인 필요</span>' : U.fmt(m.amount)}</span></a></li>`).join('')}</ul>
               </div>`).join('')}
             </details>`).join('')}
@@ -1117,6 +1198,7 @@
     try { if (navigator.storage && navigator.storage.persisted) persisted = await navigator.storage.persisted(); } catch (e) { /* 무시 */ }
     const years = A.years(recs);
     const hist = (await PS.history.get()) || {};
+    const rules = await PS.aliasStore.get();
     const when = (iso) => {
       if (!iso) return '';
       const d = new Date(iso);
@@ -1156,6 +1238,37 @@
           <p>이 앱에서 만든 백업 파일을 불러옵니다. 백업을 만든 시점의 PIN을 입력한 뒤, 방식을 고르고 결과를 미리 확인합니다.</p>
           <div class="row" style="margin-top:12px"><label class="btn"><input type="file" id="rs" accept=".json,application/json" class="sr">백업 파일 선택</label></div>
           <div id="rs-plan"></div>
+        </section>
+        <section class="block" id="alias-sec">
+          <div class="block-head"><h2>항목 묶기</h2><span class="small muted">같은 항목인데 이름이 조금 다른 경우</span></div>
+          ${(() => {
+            const AL = PS.alias;
+            const sug = AL.suggest(recs, rules);
+            const gl = A.GROUP_LABEL;
+            let h = '';
+            h += sug.length
+              ? `<div class="notice info"><strong class="nt">묶을 후보 ${sug.length}건</strong>이름이 비슷한 항목을 찾았습니다. 하나씩 확인해 주세요.</div>
+                 <ul class="lines">${sug.map((sg, i) => `<li class="line"><div class="line-main">
+                   <span class="line-name">${sg.items.map((it) => esc(it.name)).join(' · ')}<small class="sr-orig">${gl[sg.g]} · ${esc(sg.reasons.join(', '))}${sg.existingId ? ' · 기존 묶음에 추가' : ''}</small></span>
+                   <button type="button" class="btn small" data-sug="${i}">확인</button></div></li>`).join('')}</ul>`
+              : '<p class="muted">지금 묶을 후보가 없습니다.</p>';
+            h += `<h3 style="margin:18px 0 6px">현재 묶음 ${rules.groups.length}개</h3>`;
+            h += rules.groups.length ? `<ul class="lines">${rules.groups.map((gr) => `<li class="line al-group">
+                <div class="line-main"><span class="line-name"><strong>${esc(gr.name)}</strong><small class="sr-orig">${gl[gr.g]}</small></span>
+                  <span class="row"><button type="button" class="btn small" data-ren="${esc(gr.id)}">이름 바꾸기</button><button type="button" class="btn small danger" data-dis="${esc(gr.id)}">묶음 풀기</button></span></div>
+                <div class="chips">${gr.members.map((m) => `<span class="chip-x">${esc(m)}<button type="button" data-rm="${esc(gr.id)}" data-name="${esc(m)}" aria-label="${esc(m)} 빼기" title="이 이름 빼기">✕</button></span>`).join('')}</div>
+              </li>`).join('')}</ul>` : '<p class="muted">아직 묶은 항목이 없습니다.</p>';
+            h += `<details class="more-toggle"><summary>직접 묶기</summary>
+              <div style="margin-top:10px">
+                <label class="f"><span>구분</span><select class="input" id="man-g">${['payments', 'taxes', 'deductions'].map((g) => `<option value="${g}">${gl[g]}</option>`).join('')}</select></label>
+                <div id="man-list" class="al-list" style="margin-top:10px"></div>
+                <label class="f" style="margin-top:10px"><span>대표 이름</span><input class="input" id="man-rep" autocomplete="off"></label>
+                <div class="row" style="margin-top:10px"><button type="button" class="btn primary small" id="man-go">고른 이름 묶기</button></div>
+              </div></details>`;
+            h += rules.rejected.length ? `<p class="small muted" style="margin-top:12px">"서로 다른 항목"으로 답한 조합 ${rules.rejected.length}개는 다시 묻지 않습니다. <button type="button" class="btn small" id="rej-reset">모두 다시 묻기</button></p>` : '';
+            h += '<p class="small muted" style="margin-top:10px">묶음은 연도별 분석·연도 비교·검색·추세 그래프에 적용됩니다. 월별 명세는 원본 이름 그대로 보입니다. 원본 기록은 바뀌지 않습니다.</p>';
+            return h;
+          })()}
         </section>
         <section class="block">
           <div class="block-head"><h2>저장된 기록</h2></div>
@@ -1205,6 +1318,69 @@
       UI.toast(`백업 파일을 만들었습니다 (${data.count}건)`);
       V.data();
     };
+    // ---- 항목 묶기 ----
+    const AL = PS.alias;
+    const saveRules = async (r, msg) => { await PS.aliasStore.set(r); if (msg) UI.toast(msg); V.data(); };
+    const sugList = AL.suggest(recs, rules);
+    UI.$$('[data-sug]').forEach((btn) => btn.onclick = async () => {
+      const sg = sugList[Number(btn.dataset.sug)];
+      const ans = await UI.modal({ title: '같은 항목인가요?', body: PS.viewsAlias.aliasBody(sg), buttons: PS.viewsAlias.aliasButtons(sg) });
+      if (!ans || ans.act === 'later') return;
+      await saveRules(PS.viewsAlias.applyAliasAnswer(rules, sg, ans), ans.act === 'merge' ? '항목을 묶었습니다' : '서로 다른 항목으로 기록했습니다');
+    });
+    UI.$$('[data-dis]').forEach((btn) => btn.onclick = async () => {
+      const gr = rules.groups.find((x) => x.id === btn.dataset.dis);
+      if (!gr || !(await UI.confirm(`'${gr.name}' 묶음을 풀까요?`, '묶인 이름들이 다시 각각의 항목으로 보입니다. 다시 묻지 않도록 "서로 다른 항목"으로 기록합니다.', '묶음 풀기', true))) return;
+      await saveRules(AL.dissolve(rules, gr.id), '묶음을 풀었습니다');
+    });
+    UI.$$('[data-rm]').forEach((btn) => btn.onclick = async () => {
+      await saveRules(AL.removeMember(rules, btn.dataset.rm, btn.dataset.name), `'${btn.dataset.name}'을(를) 묶음에서 뺐습니다`);
+    });
+    UI.$$('[data-ren]').forEach((btn) => btn.onclick = async () => {
+      const gr = rules.groups.find((x) => x.id === btn.dataset.ren);
+      if (!gr) return;
+      const name = await UI.modal({
+        title: '대표 이름 바꾸기',
+        body: `<label class="f"><span>대표 이름</span><input class="input" id="ren-in" value="${esc(gr.name)}" autocomplete="off"></label>
+          <p class="small muted" style="margin-top:6px">묶인 이름: ${gr.members.map(esc).join(' · ')}</p>`,
+        buttons: [
+          { label: '저장', cls: 'primary', handler: (body, close) => { const v = body.querySelector('#ren-in').value.trim(); if (!v) { body.querySelector('#ren-in').classList.add('bad'); return; } close(v); } },
+          { label: '취소', value: undefined },
+        ],
+      });
+      if (name) await saveRules(AL.rename(rules, gr.id, name), '대표 이름을 바꿨습니다');
+    });
+    const rr = document.getElementById('rej-reset');
+    if (rr) rr.onclick = async () => {
+      if (!(await UI.confirm('다시 묻기로 할까요?', '"서로 다른 항목"으로 답했던 조합을 모두 지웁니다. 비슷한 이름이 다시 후보로 나옵니다.', '모두 다시 묻기'))) return;
+      await saveRules(Object.assign({}, rules, { rejected: [] }), '다시 묻도록 바꿨습니다');
+    };
+    const manG = document.getElementById('man-g');
+    const drawMan = () => {
+      const g = manG.value;
+      const count = new Map();
+      recs.forEach((r) => (r[g] || []).forEach((it) => { if (it.name) count.set(it.name, (count.get(it.name) || 0) + 1); }));
+      const names = [...count.keys()].sort((a, b) => a.localeCompare(b, 'ko'));
+      document.getElementById('man-list').innerHTML = names.length ? names.map((n) => {
+        const gr = AL.groupOf(rules, g, n);
+        return `<label class="al-item"><input type="checkbox" data-man="${esc(n)}"><span class="al-name">${esc(n)}${gr ? `<span class="tag group">묶음: ${esc(gr.name)}</span>` : ''}</span><span class="al-count">${count.get(n)}개월</span></label>`;
+      }).join('') : '<p class="muted">이 구분에 저장된 항목이 없습니다.</p>';
+      UI.$$('[data-man]').forEach((cb) => cb.onchange = () => {
+        const rep = document.getElementById('man-rep');
+        const first = UI.$$('[data-man]').find((x) => x.checked);
+        if (!rep.value.trim() && first) rep.value = first.dataset.man;
+      });
+    };
+    if (manG) {
+      manG.onchange = drawMan; drawMan();
+      document.getElementById('man-go').onclick = async () => {
+        const names = UI.$$('[data-man]').filter((x) => x.checked).map((x) => x.dataset.man);
+        const rep = document.getElementById('man-rep').value.trim();
+        if (names.length < 2) { UI.toast('묶을 이름을 두 개 이상 골라 주세요'); return; }
+        if (!rep) { document.getElementById('man-rep').classList.add('bad'); return; }
+        await saveRules(AL.merge(rules, manG.value, names, rep), '항목을 묶었습니다');
+      };
+    }
     const cu = document.getElementById('chk-update');
     if (cu) cu.onclick = async () => {
       cu.disabled = true; cu.textContent = '확인 중…';
@@ -1243,6 +1419,7 @@
       if (!ok) return;
       await S.clear();
       try { await PS.history.clear(); } catch (e) { /* 무시 */ }
+      try { await PS.aliasStore.clear(); } catch (e) { /* 무시 */ }
       UI.toast('모든 기록을 삭제했습니다'); V.data();
     };
     document.getElementById('rs').onchange = async (e) => {
@@ -1272,7 +1449,8 @@
         planBox._plan = plan;
       };
       planBox.innerHTML = `<div class="stack" style="margin-top:14px">
-        <div class="notice info">백업 파일: ${esc(f.name)} · 기록 ${incoming.length}건</div>
+        <div class="notice info">백업 파일: ${esc(f.name)} · 기록 ${incoming.length}건${incoming.aliases && incoming.aliases.groups.length ? ` · 항목 묶음 ${incoming.aliases.groups.length}개` : ''}</div>
+        ${incoming.aliases && incoming.aliases.groups.length ? '<p class="small muted">항목 묶음은 "덮어쓰기"를 고르면 백업의 것으로 바뀌고, 다른 방식이면 지금 묶음과 합쳐집니다.</p>' : ''}
         ${info.encrypted ? '' : '<div class="notice warn">암호화되지 않은 이전 형식의 백업입니다. 복원한 뒤에는 이 파일을 삭제하고 새 백업(암호화)을 받아 두세요.</div>'}
         <div class="radio-list" role="radiogroup" aria-label="복원 방식">
           <label><input type="radio" name="rmode" value="keep" checked><span><strong>기존 데이터 유지</strong><br><span class="small muted">겹치는 달은 지금 기록을 그대로 두고, 없는 달만 추가합니다.</span></span></label>
@@ -1288,7 +1466,7 @@
         const mode = planBox.querySelector('input[name="rmode"]:checked').value;
         if (mode === 'overwrite' && !(await UI.confirm('기존 기록을 모두 덮어쓸까요?', `현재 기록 ${recs.length}건이 지워집니다.`, '덮어쓰기', true))) return;
         const plan = planBox._plan;
-        try { await PS.backup.apply(plan); }
+        try { await PS.backup.apply(plan, incoming.aliases || null); }
         catch (err) { planBox.insertAdjacentHTML('beforeend', `<div class="notice err">${esc(err.message)}</div>`); return; }
         try {
           await PS.history.recordRestore({

@@ -114,7 +114,7 @@
     await tx([META], 'readwrite', (st) => { st(META).put({ id: 'attempts', fails: 0, until: 0 }); });
     return { ok: true };
   };
-  L.lock = () => { KEY = null; cache = null; if (PS.history) PS.history._reset(); };
+  L.lock = () => { KEY = null; cache = null; if (PS.history) PS.history._reset(); if (PS.aliasStore) PS.aliasStore._reset(); };
   /** 최초 설정: 기존 평문 기록(v1.0)이 있으면 암호화해서 옮긴다 */
   L.setup = async (pin) => {
     if (!L.PIN_RE.test(pin)) throw new Error('PIN은 숫자 4자리여야 합니다.');
@@ -142,17 +142,27 @@
     const key = await C.deriveKey(newPin, salt, C.ITER);
     const check = await C.encrypt(key, CHECK);
     const boxes = await Promise.all(records.map(async (r) => Object.assign({ id: r.id }, await C.encrypt(key, r))));
+    // 기록 말고도 PIN으로 암호화해 둔 부가 정보(백업·복원 이력, 항목 묶음 규칙)를 새 PIN으로 다시 암호화한다
+    const extras = [];
+    for (const id of ['history', 'aliases']) {
+      const box = await getOne(META, id);
+      if (!box || !box.ct) continue;
+      try { extras.push(Object.assign({ id }, await C.encrypt(key, await C.decrypt(oldKey, box)))); } catch (e) { /* 읽을 수 없는 것은 건너뜀 */ }
+    }
     await tx([STORE, META], 'readwrite', (st) => {
       st(STORE).clear();
       boxes.forEach((b) => st(STORE).put(b));
+      extras.forEach((b) => st(META).put(b));
       st(META).put(Object.assign({}, m, { salt, iter: C.ITER, check, changedAt: new Date().toISOString() }));
     });
     lockMeta = null; KEY = key; cache = null;
+    if (PS.history) PS.history._reset();
+    if (PS.aliasStore) PS.aliasStore._reset();
   };
   /** PIN 분실 시: 모든 기록과 PIN 설정 삭제 */
   L.resetAll = async () => {
     await tx([STORE, META], 'readwrite', (st) => { st(STORE).clear(); st(META).clear(); });
-    lockMeta = null; KEY = null; cache = null; if (PS.history) PS.history._reset();
+    lockMeta = null; KEY = null; cache = null; if (PS.history) PS.history._reset(); if (PS.aliasStore) PS.aliasStore._reset();
   };
   L.exportKeyInfo = async () => { const m = await L.meta(); return { salt: m.salt, iter: m.iter }; };
   const needKey = () => { if (!KEY) { const e = new Error('앱이 잠겨 있습니다.'); e.code = 'LOCKED'; throw e; } return KEY; };
@@ -528,15 +538,18 @@
     ['payments', 'taxes', 'deductions'].forEach((g) => {
       const names = [];
       records.forEach((r) => (r[g] || []).forEach((it) => {
-        if (it.name && hitAll(it.name, terms) && !names.includes(it.name)) names.push(it.name);
+        // 묶음이 적용된 기록이면 원래 이름(orig)으로 찾아도 대표 이름의 결과가 나온다
+        if (it.name && (hitAll(it.name, terms) || (it.orig && hitAll(it.orig, terms))) && !names.includes(it.name)) names.push(it.name);
       }));
       names.sort((a, b) => a.localeCompare(b, 'ko'));
       out.items[g] = names.map((name) => {
         const key = `${g}:${name}`;
         const months = [];
         records.forEach((r) => {
-          if (!(r[g] || []).some((i) => i.name === name)) return;
-          months.push({ year: r.year, month: r.month, amount: A.value(r, key) });
+          const hits = (r[g] || []).filter((i) => i.name === name);
+          if (!hits.length) return;
+          const origs = [...new Set(hits.map((i) => i.orig || i.name))];
+          months.push({ year: r.year, month: r.month, amount: A.value(r, key), origs });
           touched.add(r.id);
         });
         const years = [];
@@ -547,7 +560,8 @@
           if (m.amount == null) y.missing += 1; else y.sum += m.amount;
         });
         const total = months.reduce((s, m) => s + (m.amount || 0), 0);
-        return { group: g, name, years, count: months.length, total, missing: months.filter((m) => m.amount == null).length };
+        const members = [...new Set(months.flatMap((m) => m.origs))];
+        return { group: g, name, years, count: months.length, total, missing: months.filter((m) => m.amount == null).length, members };
       });
       out.count += out.items[g].length;
     });
@@ -608,6 +622,29 @@
   H._reset = () => { histCache = undefined; };
   H.clear = async () => { histCache = null; await tx([META], 'readwrite', (st) => { st(META).delete('history'); }); };
 
+  /* ================= 항목 묶음 규칙 (암호화 저장) ================= */
+  const AS = (PS.aliasStore = {});
+  let aliasCache;
+  AS.get = async () => {
+    if (!KEY) return PS.alias.empty();
+    if (aliasCache !== undefined) return aliasCache;
+    const box = await getOne(META, 'aliases');
+    if (!box || !box.ct) { aliasCache = PS.alias.empty(); return aliasCache; }
+    try { aliasCache = PS.alias.normalizeRules(await C.decrypt(KEY, box)); } catch (e) { aliasCache = PS.alias.empty(); }
+    return aliasCache;
+  };
+  AS.set = async (rules) => {
+    const r = PS.alias.normalizeRules(rules);
+    const box = await C.encrypt(needKey(), r);
+    await tx([META], 'readwrite', (st) => { st(META).put(Object.assign({ id: 'aliases' }, box)); });
+    aliasCache = r;
+    return r;
+  };
+  AS._reset = () => { aliasCache = undefined; };
+  AS.clear = async () => { aliasCache = undefined; await tx([META], 'readwrite', (st) => { st(META).delete('aliases'); }); };
+  /** 분석·비교·검색용: 대표 이름으로 바꾼 기록 (원본은 그대로) */
+  S.allCanon = async () => PS.alias.canonize(await S.all(), await AS.get());
+
   /* ================= backup / restore ================= */
   const B = (PS.backup = {});
   B.FORMAT = 'payslip-ledger-backup';
@@ -615,7 +652,8 @@
   B.make = async () => {
     const records = await S.all();
     const info = await L.exportKeyInfo();
-    const box = await C.encrypt(needKey(), { records });
+    const aliases = await AS.get();
+    const box = await C.encrypt(needKey(), { records, aliases });
     return {
       format: B.FORMAT, version: 2, encrypted: true,
       exportedAt: new Date().toISOString(), count: records.length,
@@ -633,12 +671,18 @@
     return { encrypted: false, count: obj.records.length };
   };
   B.open = async (obj, pin) => {
-    if (!obj.encrypted) return B.validateRecords(obj.records);
+    if (!obj.encrypted) {
+      const recs = B.validateRecords(obj.records);
+      recs.aliases = obj.aliases ? PS.alias.normalizeRules(obj.aliases) : null;
+      return recs;
+    }
     const key = await C.deriveKey(pin, obj.kdf.salt, obj.kdf.iterations);
     let data;
     try { data = await C.decrypt(key, { iv: obj.iv, ct: obj.ct }); }
     catch (e) { const err = new Error('PIN이 맞지 않거나 백업 파일이 손상되었습니다.'); err.code = 'BAD_PIN'; throw err; }
-    return B.validateRecords(data.records);
+    const recs = B.validateRecords(data.records);
+    recs.aliases = data.aliases ? PS.alias.normalizeRules(data.aliases) : null;   // v1.5.0 이전 백업에는 없음
+    return recs;
   };
   B.validateRecords = (records) => {
     if (!Array.isArray(records)) throw new Error('백업 파일이 손상되었습니다.');
@@ -665,12 +709,17 @@
     });
     return plan;
   };
-  B.apply = async (plan) => {
+  B.apply = async (plan, incomingAliases) => {
     const bs = await Promise.all([...plan.add, ...plan.replace].map(boxOf));
     await tx([STORE], 'readwrite', (st) => {
       if (plan.removeAll) st(STORE).clear();
       bs.forEach((b) => st(STORE).put(b));
     });
     cache = null;
+    // 묶음 규칙: 덮어쓰기는 백업의 규칙으로 교체, 나머지는 합친다(백업에 규칙이 없으면 그대로 둠)
+    if (incomingAliases) {
+      const next = plan.removeAll ? incomingAliases : PS.alias.union(await AS.get(), incomingAliases);
+      await AS.set(next);
+    }
   };
 })(typeof window !== 'undefined' ? window : globalThis);
